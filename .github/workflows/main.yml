@@ -33,29 +33,31 @@ jobs:
       - name: Install Android SDK Platforms
         run: |
           sdkmanager --install \
-            "platform-tools" \
+            "platforms;android-29" \
+            "platforms;android-30" \
+            "platforms;android-31" \
+            "platforms;android-32" \
+            "platforms;android-33" \
             "platforms;android-34" \
             "platforms;android-35" \
             "platforms;android-36" \
+            "build-tools;33.0.2" \
             "build-tools;34.0.0" \
             "build-tools;35.0.0" \
             "build-tools;36.0.0"
 
-      - name: Find and Extract Android ZIP
-        id: project
+      - name: Find and Extract ZIP
+        id: extract
         shell: bash
         run: |
           mapfile -t ZIPS < <(
-            find . -type f -iname "*.zip" \
-              -not -path "./.git/*" \
-              -not -path "./_android_project/*"
+            find . -maxdepth 3 -type f -iname "*.zip" \
+              -not -path "./.git/*"
           )
 
           if [ "${#ZIPS[@]}" -eq 0 ]; then
-            echo "No Android ZIP found."
-            echo "Upload one project ZIP to the repository."
-            echo "found=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "ERROR: No ZIP found."
+            exit 1
           fi
 
           if [ "${#ZIPS[@]}" -ne 1 ]; then
@@ -64,45 +66,84 @@ jobs:
           fi
 
           mkdir -p _android_project
-
           unzip -q "${ZIPS[0]}" -d _android_project
 
           echo "ZIP extracted successfully."
 
-          mapfile -t WRAPPERS < <(
-            find _android_project -type f -name gradlew
-          )
+          SETTINGS=$(find _android_project -type f \
+            \( -name settings.gradle -o -name settings.gradle.kts \) \
+            | head -n 1)
 
-          if [ "${#WRAPPERS[@]}" -eq 0 ]; then
-            echo "ERROR: Gradle wrapper not found."
+          if [ -n "$SETTINGS" ]; then
+            ROOT=$(dirname "$SETTINGS")
+          else
+            ROOT=$(find _android_project -type f \
+              \( -name build.gradle -o -name build.gradle.kts \) \
+              | while read -r FILE; do
+                  DIR=$(dirname "$FILE")
+                  if [ -f "$DIR/app/build.gradle" ] || \
+                     [ -f "$DIR/app/build.gradle.kts" ] || \
+                     [ -f "$DIR/src/main/AndroidManifest.xml" ]; then
+                    echo "$DIR"
+                    break
+                  fi
+                done | head -n 1)
+          fi
+
+          if [ -z "$ROOT" ]; then
+            echo "ERROR: Android Gradle project not found."
             exit 1
           fi
 
-          ROOT="$(dirname "${WRAPPERS[0]}")"
+          echo "Project root: $ROOT"
 
-          chmod +x "$ROOT/gradlew"
+          WRAPPER="$ROOT/gradlew"
+          PROPS="$ROOT/gradle/wrapper/gradle-wrapper.properties"
+
+          if [ -f "$WRAPPER" ]; then
+            echo "method=wrapper" >> "$GITHUB_OUTPUT"
+            chmod +x "$WRAPPER"
+          else
+            VERSION="8.9"
+
+            if [ -f "$PROPS" ]; then
+              URL=$(grep '^distributionUrl=' "$PROPS" | head -n 1)
+              FOUND=$(echo "$URL" | grep -oE 'gradle-[0-9]+(\.[0-9]+)*' | head -n 1 | sed 's/gradle-//')
+
+              if [ -n "$FOUND" ]; then
+                VERSION="$FOUND"
+              fi
+            fi
+
+            echo "method=installed" >> "$GITHUB_OUTPUT"
+            echo "gradle_version=$VERSION" >> "$GITHUB_OUTPUT"
+            echo "Using Gradle $VERSION"
+          fi
 
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
-          echo "found=true" >> "$GITHUB_OUTPUT"
 
-          echo "Android project: $ROOT"
+      - name: Setup Gradle
+        if: steps.extract.outputs.method == 'installed'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.extract.outputs.gradle_version }}
 
       - name: Build Android APK
-        if: steps.project.outputs.found == 'true'
         env:
-          PROJECT_DIR: ${{ steps.project.outputs.root }}
+          PROJECT_DIR: ${{ steps.extract.outputs.root }}
+          BUILD_METHOD: ${{ steps.extract.outputs.method }}
         run: |
           cd "$GITHUB_WORKSPACE/$PROJECT_DIR"
 
-          ./gradlew \
-            --no-daemon \
-            --stacktrace \
-            assembleDebug
+          if [ "$BUILD_METHOD" = "wrapper" ]; then
+            ./gradlew --no-daemon assembleDebug --stacktrace
+          else
+            gradle --no-daemon assembleDebug --stacktrace
+          fi
 
       - name: Collect APK
-        if: steps.project.outputs.found == 'true'
         env:
-          PROJECT_DIR: ${{ steps.project.outputs.root }}
+          PROJECT_DIR: ${{ steps.extract.outputs.root }}
         run: |
           mkdir -p "$GITHUB_WORKSPACE/apk-output"
 
@@ -112,14 +153,13 @@ jobs:
             -exec cp {} "$GITHUB_WORKSPACE/apk-output/" \;
 
           if [ -z "$(ls -A apk-output)" ]; then
-            echo "ERROR: No APK generated."
+            echo "ERROR: APK was not generated."
             exit 1
           fi
 
           ls -lh apk-output/
 
       - name: Upload APK
-        if: steps.project.outputs.found == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: Universal-Android-APK
