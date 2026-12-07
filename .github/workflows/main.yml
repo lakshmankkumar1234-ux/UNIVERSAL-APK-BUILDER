@@ -25,11 +25,13 @@ jobs:
           java-version: '17'
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+          accept-android-sdk-licenses: true
 
-      - name: Accept SDK Licenses and Install SDK
+      - name: Install Android SDK Platforms
         run: |
-          yes | sdkmanager --licenses || true
           sdkmanager --install \
             "platform-tools" \
             "platforms;android-34" \
@@ -44,21 +46,25 @@ jobs:
         shell: bash
         run: |
           mapfile -t ZIPS < <(
-            find . -maxdepth 2 -type f -iname "*.zip" \
-            -not -path "./.git/*"
+            find . -type f -iname "*.zip" \
+              -not -path "./.git/*" \
+              -not -path "./_android_project/*"
           )
 
           if [ "${#ZIPS[@]}" -eq 0 ]; then
-            echo "No ZIP found. Upload an Android project ZIP."
+            echo "No Android ZIP found."
+            echo "Upload one project ZIP to the repository."
+            echo "found=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           if [ "${#ZIPS[@]}" -ne 1 ]; then
-            echo "ERROR: Keep only ONE project ZIP in repository."
+            echo "ERROR: Keep only ONE project ZIP."
             exit 1
           fi
 
           mkdir -p _android_project
+
           unzip -q "${ZIPS[0]}" -d _android_project
 
           echo "ZIP extracted successfully."
@@ -68,7 +74,7 @@ jobs:
           )
 
           if [ "${#WRAPPERS[@]}" -eq 0 ]; then
-            echo "ERROR: Gradle wrapper (gradlew) not found."
+            echo "ERROR: Gradle wrapper not found."
             exit 1
           fi
 
@@ -79,19 +85,44 @@ jobs:
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
           echo "found=true" >> "$GITHUB_OUTPUT"
 
+          echo "Android project: $ROOT"
+
       - name: Build Android APK
         if: steps.project.outputs.found == 'true'
-        working-directory: .
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.root }}
         run: |
-          cd "${{ steps.project.outputs.root }}"
-          ./gradlew --no-daemon assembleDebug --stacktrace
+          cd "$GITHUB_WORKSPACE/$PROJECT_DIR"
+
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            assembleDebug
+
+      - name: Collect APK
+        if: steps.project.outputs.found == 'true'
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.root }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/apk-output"
+
+          find "$GITHUB_WORKSPACE/$PROJECT_DIR" \
+            -type f -name "*.apk" \
+            -path "*/build/outputs/apk/*" \
+            -exec cp {} "$GITHUB_WORKSPACE/apk-output/" \;
+
+          if [ -z "$(ls -A apk-output)" ]; then
+            echo "ERROR: No APK generated."
+            exit 1
+          fi
+
+          ls -lh apk-output/
 
       - name: Upload APK
         if: steps.project.outputs.found == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: Android-APK
-          path: |
-            _android_project/**/build/outputs/apk/debug/*.apk
+          name: Universal-Android-APK
+          path: apk-output/*.apk
           if-no-files-found: error
           retention-days: 30
